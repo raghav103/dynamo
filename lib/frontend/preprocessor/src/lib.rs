@@ -4891,6 +4891,23 @@ impl OpenAIPreprocessor {
         entries: &[MmRoutingEntry],
         token_ids: &[dynamo_frontend_protocols::TokenIdType],
     ) -> Option<dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo> {
+        #[cfg(feature = "media-ffmpeg")]
+        let video_processor = self.video_routing_processor.as_ref();
+        #[cfg(not(feature = "media-ffmpeg"))]
+        let video_processor = None;
+        self.exact_routing_info(video_processor, entries, token_ids)
+    }
+
+    /// The exact routing view of a request whose media are `entries`, in
+    /// prompt order. `video_processor` is the processor that built the video
+    /// entries; a preprocessor holds one only with frontend video decoding.
+    #[cfg(feature = "mm-routing")]
+    fn exact_routing_info(
+        &self,
+        video_processor: Option<&mm_routing::VideoRoutingProcessor>,
+        entries: &[MmRoutingEntry],
+        token_ids: &[dynamo_frontend_protocols::TokenIdType],
+    ) -> Option<dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo> {
         use dynamo_frontend_protocols::worker::preprocessor::MmRoutingInfo;
 
         if entries.is_empty() {
@@ -5047,15 +5064,10 @@ impl OpenAIPreprocessor {
             // the frontend-tokenized prompt.
             let routing_bos =
                 routing_bos_to_prepend(self.routing_prepend_bos, image_counter_required);
-            #[cfg(feature = "media-ffmpeg")]
-            let kv_event_mm_identity = self
-                .video_routing_processor
-                .as_ref()
+            let kv_event_mm_identity = video_processor
                 .map_or(mm_routing::KvEventMmIdentity::MmMetadata, |processor| {
                     processor.kv_event_mm_identity()
                 });
-            #[cfg(not(feature = "media-ffmpeg"))]
-            let kv_event_mm_identity = mm_routing::KvEventMmIdentity::MmMetadata;
             match apply_tracked_mm_replacements(
                 routing_bos,
                 &replacements,
