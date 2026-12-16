@@ -1,16 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Image routing counts from the `dynamo-multimodal` family planners.
+//! Image routing counts and layouts from `dynamo-multimodal`. The crate
+//! picks the model family: every checkpoint that its registry resolves gets
+//! the family processor that `build_processor` gives.
 
 use std::{ops::Range, path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use dynamo_multimodal::MmError;
-use dynamo_multimodal::models::glm5_next::{Glm5NextImageSpec, Glm5NextProcessor};
-use dynamo_multimodal::models::inkling2::Inkling2Processor;
 use dynamo_multimodal::models::kimi_k3::KimiK3Processor;
-use dynamo_multimodal::models::kimi_k25::KimiK25Processor;
 use dynamo_multimodal::models::nemotron_vl::{
     NemotronVlBudget, NemotronVlProcessor, NemotronVlSpec, NemotronVlTileRule, NemotronVlVideo,
     VIDEO_SLOT_MARKER,
@@ -19,7 +18,9 @@ use dynamo_multimodal::models::qwen_vl::{QwenVlMedia, QwenVlProcessor};
 use dynamo_multimodal::processor::{
     ExpansionPart, MediaMetadata, MmFamilyProcessor, Segment, TextEncoder, TokenLayout,
 };
-use dynamo_multimodal::registry::{MediaTokenIds, ProcessorSpec, spec_from_model_dir};
+use dynamo_multimodal::registry::{
+    MediaTokenIds, ProcessorSpec, build_processor, spec_from_model_dir,
+};
 use dynamo_multimodal::token_layout::{ExpandedPrompt, apply_layout};
 
 use dynamo_frontend_protocols::TokenIdType;
@@ -29,16 +30,27 @@ use super::image::ImageRoutingRuntime;
 use super::{VideoRoutingInput, VideoRoutingReplacement};
 
 enum Planner {
-    /// A family that lays out images from their sizes alone.
+    /// The processor that `dynamo-multimodal` builds for the checkpoint's
+    /// family. The family trait counts and lays out each image.
     Family(Box<dyn MmFamilyProcessor>),
-    /// Its layout encodes each image's size with the host tokenizer.
+    /// Kimi-K3 and K3.1. The family trait lays out the images, with the host
+    /// tokenizer for each size header. Its `num_media_tokens` is `Unsupported`,
+    /// because the span holds that header, so the pad run is counted from the
+    /// family's own plan.
     KimiK3(Box<KimiK3Processor>),
-    /// Each request plans with its own context length.
+    /// Nemotron 3 Nano Omni. Each request plans with the context length that
+    /// the deployment serves. The family trait takes no context length: its
+    /// layout plans with the checkpoint's own, and its `num_media_tokens` is
+    /// `Unsupported` for a budget that the images of a request share.
     NemotronVl(Box<NemotronVlProcessor>),
 }
 
+/// The side of the square image that [`ImageRoutingProcessor::try_new`] lays
+/// out to check the placeholder id.
+const PLACEHOLDER_CHECK_SIDE: u32 = 448;
+
 /// Maps image dimensions to model-visible token counts with the checkpoint's
-/// `dynamo-multimodal` planner. Most planners count each image independently;
+/// `dynamo-multimodal` processor. Most families count each image independently;
 /// Nemotron's also consumes request-wide context.
 pub struct ImageRoutingProcessor {
     planner: Planner,
@@ -66,6 +78,13 @@ pub(crate) struct ExpandedImages {
 }
 
 impl ExpandedImages {
+    /// Whether an image's expansion holds ids next to its feature run, such
+    /// as markers or separators, or more than one feature run.
+    pub(crate) fn has_structural_tokens(&self) -> bool {
+        (self.spans.iter().zip(&self.feature_ranges))
+            .any(|(span, ranges)| ranges.as_slice() != std::slice::from_ref(span))
+    }
+
     /// The expansion of image `index`, with `feature` at each feature position.
     pub(crate) fn image_tokens(&self, index: usize, feature: TokenIdType) -> Vec<TokenIdType> {
         let span = self.spans[index].clone();
@@ -78,8 +97,13 @@ impl ExpandedImages {
 }
 
 impl ImageRoutingProcessor {
+    /// Builds the processor of the family that `dynamo-multimodal` resolves
+    /// from the checkpoint's files. Dynamo keeps no list of families.
+    ///
     /// Returns `Err` when `dynamo-multimodal` does not plan the checkpoint's
-    /// `model_type` or refuses its configuration files. Callers
+    /// `model_type` or refuses its configuration files, when the family does
+    /// not lay out an image at the placeholder id (see `check_placeholder`),
+    /// and for Nemotron 3.5 Super VL. Callers
     /// should treat the error as "MM-aware routing disabled for this model"
     /// rather than failing the request: the preprocessor logs a warning and
     /// routes by text prefix only.
@@ -104,30 +128,73 @@ impl ImageRoutingProcessor {
             _ => Vec::new(),
         };
         let planner = match spec {
-            ProcessorSpec::QwenVl(spec) => Planner::Family(Box::new(QwenVlProcessor::new(spec)?)),
             ProcessorSpec::KimiK3(spec) => Planner::KimiK3(Box::new(KimiK3Processor::new(spec)?)),
-            ProcessorSpec::KimiK25(spec) => Planner::Family(Box::new(KimiK25Processor::new(spec)?)),
-            // The pixel knobs of a full checkpoint select Glm5NextImage; routing needs only its planner.
-            ProcessorSpec::Glm5Next(spec)
-            | ProcessorSpec::Glm5NextImage(Glm5NextImageSpec { planner: spec, .. }) => {
-                Planner::Family(Box::new(Glm5NextProcessor::new(spec)?))
-            }
             ProcessorSpec::NemotronVl(spec) if is_nano_omni_vllm(&spec) => {
                 Planner::NemotronVl(Box::new(NemotronVlProcessor::new(spec)?))
             }
-            ProcessorSpec::Inkling2(spec) => {
-                Planner::Family(Box::new(Inkling2Processor::new(spec)?))
-            }
-            _ => bail!(
+            // Nemotron 3.5 Super VL. `dynamo-multimodal` resolves the profile of
+            // the checkpoint's HF processor. It documents another profile for
+            // SGLang and none for vLLM, so no worker is known to plan as it does.
+            ProcessorSpec::NemotronVl(_) => bail!(
                 "mm-routing: model_id={model_id:?} resolves to a dynamo-multimodal family that routing does not plan"
             ),
+            spec => Planner::Family(build_processor(spec)?),
         };
-        Ok(Self {
+        let processor = Self {
             planner,
             image_token_id,
             markers,
             model_id: model_id.to_string(),
-        })
+        };
+        processor.check_placeholder()?;
+        Ok(processor)
+    }
+
+    /// The frontend and its workers find an image by one id: the placeholder
+    /// that the chat template writes, which is also the id at each feature
+    /// position. A family whose layout reads another prompt token can pass no
+    /// request, so it gets no processor, and its workers publish no image id.
+    /// Llama 4 reads `<|image|>` and writes `<|patch|>`; Phi-3 Vision reads
+    /// one numbered tag for each image.
+    fn check_placeholder(&self) -> Result<()> {
+        // Kimi-K3 lays out one image in `check_tokenizer`, which has the
+        // tokenizer that its layout needs. Nemotron's ids are checked there too.
+        let Planner::Family(processor) = &self.planner else {
+            return Ok(());
+        };
+        let placeholder =
+            i32::try_from(self.image_token_id).context("mm-routing: image token id exceeds i32")?;
+        let image = [MediaMetadata::Image {
+            width: PLACEHOLDER_CHECK_SIDE,
+            height: PLACEHOLDER_CHECK_SIDE,
+        }];
+        let model_id = &self.model_id;
+        match processor.layout_from_metadata(&[placeholder], &image) {
+            Ok(layout) => {
+                let features_hold_placeholder = layout.segments.iter().all(|segment| {
+                    match segment {
+                        Segment::Media { expansion, .. } => expansion.iter().all(|part| {
+                            !matches!(part, ExpansionPart::Feature { id, .. } if *id != placeholder)
+                        }),
+                        Segment::Text(_) => true,
+                    }
+                });
+                anyhow::ensure!(
+                    features_hold_placeholder,
+                    "mm-routing: model_id={model_id:?}: dynamo-multimodal writes another id than \
+                     placeholder id {placeholder} at feature positions"
+                );
+            }
+            // The checkpoint's settings can refuse the test image itself; each
+            // request then fails on its own. A family that reads the placeholder
+            // also refuses a prompt that holds it without an image.
+            Err(error) => anyhow::ensure!(
+                processor.layout_from_metadata(&[placeholder], &[]).is_err(),
+                "mm-routing: model_id={model_id:?}: dynamo-multimodal lays out no image at \
+                 placeholder id {placeholder}, the id of its feature positions: {error}"
+            ),
+        }
+        Ok(())
     }
 
     /// Construct a processor and validate that its exact-routing contract is
@@ -148,6 +215,10 @@ impl ImageRoutingProcessor {
 
     /// Count one image. Unsupported geometry must disable exact routing;
     /// callers must not substitute a zero or approximate count on failure.
+    ///
+    /// For most families this is the image's whole span in the prompt, which
+    /// can hold marker and separator ids next to the feature positions. For
+    /// Kimi-K3 and Nemotron it is the feature positions alone.
     pub fn count_tokens(&self, width: u32, height: u32) -> Result<usize> {
         let image = MediaMetadata::Image { width, height };
         Ok(match &self.planner {
@@ -209,8 +280,12 @@ impl ImageRoutingProcessor {
             .iter()
             .map(|&(width, height)| MediaMetadata::Image { width, height })
             .collect();
+        // The trait's entry point for hosts. A family without text in its
+        // expansion does not call the encoder.
         let layout = match &self.planner {
-            Planner::Family(processor) => processor.layout_from_metadata(&ids, &media)?,
+            Planner::Family(processor) => {
+                processor.layout_from_metadata_with_text(&ids, &media, &ControlText(tokenizer))?
+            }
             Planner::KimiK3(processor) => {
                 processor.layout_from_metadata_with_text(&ids, &media, &ControlText(tokenizer))?
             }
@@ -271,6 +346,9 @@ impl ImageRoutingProcessor {
         Ok(())
     }
 
+    /// Whether Generate can route this family's images. For a `Family`
+    /// processor the request decides: see
+    /// [`ExpandedImages::has_structural_tokens`].
     pub(crate) fn supports_generate_image_routing(&self) -> bool {
         match &self.planner {
             Planner::Family(_) => true,
@@ -350,7 +428,8 @@ fn apply_token_layout(ids: &[i32], layout: &TokenLayout) -> Result<ExpandedPromp
     Ok(apply_layout(ids, layout, &feature_counts, usize::MAX)?)
 }
 
-/// Kimi-K3's size header: each control token in it encodes to its id.
+/// The text of an image expansion, such as Kimi-K3's size header: each
+/// control token in it encodes to its id.
 struct ControlText<'a>(&'a dyn Tokenizer);
 
 impl TextEncoder for ControlText<'_> {
@@ -1827,6 +1906,1079 @@ pub(crate) mod tests {
         assert_eq!(
             &routing.routing_token_ids[..routing.expanded_prompt_len],
             normalized_worker.as_slice()
+        );
+    }
+
+    // Checkpoints of the families that routing takes from `dynamo-multimodal`
+    // without a list of its own. Each holds the files that the crate's resolver
+    // reads, trimmed as `tests/model_dir_resolution.rs` and `tests/fixtures`
+    // of dynamo-multimodal 0.2.51 have them.
+
+    fn model_dir(files: &[(&str, serde_json::Value)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, value) in files {
+            write_json(dir.path(), name, value);
+        }
+        dir
+    }
+
+    /// A `tokenizer.json` that holds only added tokens.
+    fn added_tokens(tokens: &[(u32, &str)]) -> serde_json::Value {
+        let tokens: Vec<_> = (tokens.iter())
+            .map(|(id, content)| serde_json::json!({"id": id, "content": content}))
+            .collect();
+        serde_json::json!({"added_tokens": tokens})
+    }
+
+    const CLIP_MEAN: [f64; 3] = [0.48145466, 0.4578275, 0.40821073];
+    const CLIP_STD: [f64; 3] = [0.26862954, 0.26130258, 0.27577711];
+
+    /// Trimmed from llava-hf/llava-1.5-7b-hf.
+    fn llava_model_dir() -> tempfile::TempDir {
+        model_dir(&[
+            (
+                "config.json",
+                serde_json::json!({
+                    "image_token_index": 32000, "model_type": "llava",
+                    "vision_config": {
+                        "image_size": 336, "model_type": "clip_vision_model", "patch_size": 14
+                    },
+                    "vision_feature_layer": -2, "vision_feature_select_strategy": "default"
+                }),
+            ),
+            (
+                "preprocessor_config.json",
+                serde_json::json!({
+                    "crop_size": {"height": 336, "width": 336},
+                    "do_center_crop": true, "do_convert_rgb": true, "do_normalize": true,
+                    "do_rescale": true, "do_resize": true, "image_mean": CLIP_MEAN,
+                    "image_processor_type": "CLIPImageProcessor", "image_std": CLIP_STD,
+                    "processor_class": "LlavaProcessor", "resample": 3,
+                    "rescale_factor": 0.00392156862745098_f64, "size": {"shortest_edge": 336}
+                }),
+            ),
+        ])
+    }
+
+    /// Trimmed from llava-hf/llava-v1.6-mistral-7b-hf.
+    fn llava_next_model_dir() -> tempfile::TempDir {
+        let pinpoints =
+            serde_json::json!([[336, 672], [672, 336], [672, 672], [1008, 336], [336, 1008]]);
+        model_dir(&[
+            (
+                "config.json",
+                serde_json::json!({
+                    "image_grid_pinpoints": pinpoints, "image_token_index": 32000,
+                    "model_type": "llava_next",
+                    "vision_config": {
+                        "image_size": 336, "model_type": "clip_vision_model", "patch_size": 14
+                    },
+                    "vision_feature_layer": -2, "vision_feature_select_strategy": "default"
+                }),
+            ),
+            (
+                "preprocessor_config.json",
+                serde_json::json!({
+                    "aspect_ratio_setting": "anyres", "crop_size": {"height": 336, "width": 336},
+                    "do_center_crop": true, "do_convert_rgb": true, "do_normalize": true,
+                    "do_pad": true, "do_rescale": true, "do_resize": true,
+                    "image_grid_pinpoints": pinpoints, "image_mean": CLIP_MEAN,
+                    "image_processor_type": "LlavaNextImageProcessor", "image_std": CLIP_STD,
+                    "processor_class": "LlavaNextProcessor", "resample": 3,
+                    "rescale_factor": 0.00392156862745098_f64, "size": {"shortest_edge": 336}
+                }),
+            ),
+        ])
+    }
+
+    /// Trimmed from meta-llama/Llama-4-Scout-17B-16E-Instruct.
+    fn llama4_model_dir() -> tempfile::TempDir {
+        model_dir(&[
+            (
+                "config.json",
+                serde_json::json!({
+                    "model_type": "llama4", "image_token_index": 200092,
+                    "vision_config": {"patch_size": 14, "pixel_shuffle_ratio": 0.5}
+                }),
+            ),
+            (
+                "preprocessor_config.json",
+                serde_json::json!({
+                    "do_convert_rgb": true, "do_normalize": true, "do_rescale": true,
+                    "do_resize": true, "image_mean": [0.5, 0.5, 0.5],
+                    "image_processor_type": "Llama4ImageProcessorFast",
+                    "image_std": [0.5, 0.5, 0.5], "max_patches": 16,
+                    "processor_class": "Llama4Processor", "resample": 2,
+                    "rescale_factor": 0.00392156862745098_f64, "resize_to_max_canvas": false,
+                    "size": {"height": 336, "width": 336}
+                }),
+            ),
+            (
+                "tokenizer.json",
+                added_tokens(&[
+                    (200080, "<|image_start|>"),
+                    (200081, "<|image_end|>"),
+                    (200084, "<|tile_x_separator|>"),
+                    (200085, "<|tile_y_separator|>"),
+                    (200090, "<|image|>"),
+                    (200092, "<|patch|>"),
+                ]),
+            ),
+        ])
+    }
+
+    /// Trimmed from microsoft/Phi-3.5-vision-instruct.
+    fn phi3_v_model_dir() -> tempfile::TempDir {
+        model_dir(&[
+            ("config.json", serde_json::json!({"model_type": "phi3_v"})),
+            (
+                "preprocessor_config.json",
+                serde_json::json!({
+                    "auto_map": {
+                        "AutoImageProcessor": "processing_phi3_v.Phi3VImageProcessor",
+                        "AutoProcessor": "processing_phi3_v.Phi3VProcessor"
+                    },
+                    "do_convert_rgb": true, "image_mean": CLIP_MEAN,
+                    "image_processor_type": "Phi3VImageProcessor", "image_std": CLIP_STD,
+                    "num_crops": 4, "num_img_tokens": 144, "processor_class": "Phi3VProcessor"
+                }),
+            ),
+            (
+                "tokenizer.json",
+                added_tokens(&[(32010, "<|user|>"), (32044, "<|image|>")]),
+            ),
+        ])
+    }
+
+    /// Trimmed from google/gemma-4-31B-it. google/gemma-4-12B (`unified`)
+    /// differs in the model type and the two class names.
+    fn gemma4_model_dir(unified: bool) -> tempfile::TempDir {
+        let (model_type, processor, image_processor) = if unified {
+            (
+                "gemma4_unified",
+                "Gemma4UnifiedProcessor",
+                "Gemma4UnifiedImageProcessor",
+            )
+        } else {
+            ("gemma4", "Gemma4Processor", "Gemma4ImageProcessor")
+        };
+        model_dir(&[
+            (
+                "config.json",
+                serde_json::json!({
+                    "model_type": model_type, "image_token_id": 258880,
+                    "boi_token_id": 255999, "eoi_token_id": 258882, "video_token_id": 258884
+                }),
+            ),
+            (
+                "processor_config.json",
+                serde_json::json!({
+                    "image_processor": {
+                        "do_convert_rgb": true, "do_normalize": false, "do_rescale": true,
+                        "do_resize": true, "image_mean": [0, 0, 0],
+                        "image_processor_type": image_processor, "image_std": [1, 1, 1],
+                        "max_soft_tokens": 280, "patch_size": 16, "pooling_kernel_size": 3,
+                        "resample": 3, "rescale_factor": 0.00392156862745098_f64
+                    },
+                    "image_seq_length": 280, "processor_class": processor
+                }),
+            ),
+            (
+                "tokenizer_config.json",
+                serde_json::json!({
+                    "boi_token": "<|image>", "eoi_token": "<image|>", "image_token": "<|image|>",
+                    "processor_class": processor
+                }),
+            ),
+            (
+                "tokenizer.json",
+                added_tokens(&[
+                    (255999, "<|image>"),
+                    (258880, "<|image|>"),
+                    (258882, "<image|>"),
+                ]),
+            ),
+        ])
+    }
+
+    /// The `processor_config.json` of tencent/Hy4, and its `config.json` cut to
+    /// the token ids and the `vision_config` keys that the resolver reads.
+    fn hy_v4_vl_model_dir() -> tempfile::TempDir {
+        model_dir(&[
+            (
+                "config.json",
+                serde_json::json!({
+                    "model_type": "hy_v4_vl", "image_token_id": 120120,
+                    "image_start_token_id": 120118, "image_end_token_id": 120119,
+                    "video_token_id": 120124,
+                    "vision_config": {
+                        "patch_size": 16, "spatial_merge_size": 2, "temporal_patch_size": 1,
+                        "spatial_patch_size": 1, "cat_extra_token": 0
+                    }
+                }),
+            ),
+            (
+                "processor_config.json",
+                serde_json::json!({
+                    "image_processor": {
+                        "device": "cpu", "do_convert_rgb": true, "do_normalize": true,
+                        "do_rescale": true, "do_resize": true,
+                        "image_mean": [0.5_f64, 0.5_f64, 0.5_f64],
+                        "image_processor_type": "HYV4VLImageProcessor",
+                        "image_std": [0.5_f64, 0.5_f64, 0.5_f64], "max_frames": 1024,
+                        "max_pixels": 4194304, "merge_size": 2, "min_frames": 2,
+                        "min_pixels": 4096, "patch_size": 16, "resample": 1,
+                        "rescale_factor": 0.00392156862745098_f64,
+                        "size": {"longest_edge": 4194304, "shortest_edge": 4096},
+                        "spatial_patch_size": 1, "temporal_patch_size": 1,
+                        "timestamp_token_per_frame": 6, "timestamp_token_reserve": 1000,
+                        "video_max_image_size": 1024
+                    },
+                    "processor_class": "HYV4VLProcessor",
+                    "video_processor": {
+                        "do_convert_rgb": true, "do_normalize": true, "do_rescale": true,
+                        "do_resize": true, "do_sample_frames": false, "fps": 2,
+                        "image_mean": [0.5_f64, 0.5_f64, 0.5_f64],
+                        "image_std": [0.5_f64, 0.5_f64, 0.5_f64], "max_frames": 1024,
+                        "max_pixels": 4194304, "merge_size": 2, "min_frames": 2,
+                        "min_pixels": 4096, "patch_size": 16, "resample": 1,
+                        "rescale_factor": 0.00392156862745098_f64, "return_metadata": false,
+                        "size": {"longest_edge": 4194304, "shortest_edge": 4096},
+                        "spatial_patch_size": 1, "temporal_patch_size": 1,
+                        "timestamp_token_per_frame": 6, "timestamp_token_reserve": 1000,
+                        "video_max_image_size": 1024,
+                        "video_processor_type": "HYV4VLVideoProcessor"
+                    }
+                }),
+            ),
+            (
+                "tokenizer_config.json",
+                serde_json::json!({
+                    "image_start_token": "<｜hy_image▁start:opensource｜>",
+                    "image_end_token": "<｜hy_image▁end:opensource｜>",
+                    "image_token": "<｜hy_image▁pad:opensource｜>",
+                    "processor_class": "HYV4VLProcessor"
+                }),
+            ),
+            (
+                "tokenizer.json",
+                added_tokens(&[
+                    (120118, "<｜hy_image▁start:opensource｜>"),
+                    (120119, "<｜hy_image▁end:opensource｜>"),
+                    (120120, "<｜hy_image▁pad:opensource｜>"),
+                    (120121, "<｜hy_image▁newline:opensource｜>"),
+                    (120122, "<｜hy_video▁start:opensource｜>"),
+                    (120123, "<｜hy_video▁end:opensource｜>"),
+                    (120124, "<｜hy_video▁pad:opensource｜>"),
+                ]),
+            ),
+        ])
+    }
+
+    /// The `<im_patch>`, `<im_start>`, `<im_end>`, `<patch_start>`, `<patch_end>`
+    /// and `<patch_newline>` ids of stepfun-ai/step3, Step-3.7-Flash and
+    /// Step-5-Preview.
+    const STEP3_IDS: [u32; 6] = [128001, 128000, 128002, 128003, 128005, 128004];
+
+    /// A Step3-VL family checkpoint: its `config.json`, with the vision
+    /// geometry of the real checkpoints, the processor file when it ships one,
+    /// and the six image tokens of its tokenizer.
+    fn step3_model_dir(
+        mut config: serde_json::Value,
+        processor: bool,
+        ids: [u32; 6],
+    ) -> tempfile::TempDir {
+        config["understand_projector_stride"] = 2.into();
+        config["vision_config"] = serde_json::json!({"patch_size": 14});
+        let names = [
+            "<im_patch>",
+            "<im_start>",
+            "<im_end>",
+            "<patch_start>",
+            "<patch_end>",
+            "<patch_newline>",
+        ];
+        let tokens: Vec<_> = ids.into_iter().zip(names).collect();
+        let mut files = vec![
+            ("config.json", config),
+            ("tokenizer.json", added_tokens(&tokens)),
+        ];
+        if processor {
+            files.push((
+                "processor_config.json",
+                serde_json::json!({
+                    "auto_map": {"AutoProcessor": "processing_step3.Step3VLProcessor"}
+                }),
+            ));
+        }
+        model_dir(&files)
+    }
+
+    /// stepfun-ai/step3, Step-3.7-Flash, Step-5-Preview and Step3-VL-10B, one
+    /// for each model type of the family.
+    fn step3_model_dirs() -> [(&'static str, tempfile::TempDir, [u32; 6]); 4] {
+        [
+            (
+                "step3_vl",
+                step3_model_dir(
+                    serde_json::json!({
+                        "model_type": "step3_vl",
+                        "image_token_id": 128001,
+                        "auto_map": {"AutoConfig": "configuration_step3.Step3VLConfig"}
+                    }),
+                    true,
+                    STEP3_IDS,
+                ),
+                STEP3_IDS,
+            ),
+            (
+                "step3p7",
+                step3_model_dir(
+                    serde_json::json!({
+                        "model_type": "step3p7",
+                        "image_token_id": 128001,
+                        "auto_map": {
+                            "AutoConfig": "configuration_step3p7.Step3p7Config",
+                            "AutoProcessor": "processing_step3.Step3VLProcessor"
+                        }
+                    }),
+                    false,
+                    STEP3_IDS,
+                ),
+                STEP3_IDS,
+            ),
+            (
+                "step5_vl",
+                step3_model_dir(
+                    serde_json::json!({"model_type": "step5_vl", "image_token_id": 128001}),
+                    false,
+                    STEP3_IDS,
+                ),
+                STEP3_IDS,
+            ),
+            (
+                "step_robotics",
+                step3_model_dir(
+                    serde_json::json!({
+                        "model_type": "step_robotics",
+                        "image_token_id": 151679,
+                        "auto_map": {"AutoConfig": "configuration_step_vl.StepRoboticsConfig"}
+                    }),
+                    true,
+                    [151679, 151680, 151681, 151689, 151690, 151691],
+                ),
+                [151679, 151680, 151681, 151689, 151690, 151691],
+            ),
+        ]
+    }
+
+    /// The `params.json`, `processor_config.json` and `config.json` of
+    /// mistralai/Mistral-Large-4-1T-A52B, trimmed.
+    fn pixtral_model_dir() -> tempfile::TempDir {
+        model_dir(&[
+            (
+                "params.json",
+                serde_json::json!({
+                    "vision_encoder": {
+                        "image_token_id": 10, "image_break_token_id": 12,
+                        "image_end_token_id": 13, "intermediate_size": 6144,
+                        "num_hidden_layers": 30, "num_attention_heads": 16,
+                        "mm_projector_id": "patch_merge", "spatial_merge_size": 2,
+                        "hidden_size": 2048, "num_channels": 3, "image_size": 1540,
+                        "max_image_size": 1540, "patch_size": 14, "rope_theta": 10000.0_f64,
+                        "add_pre_mm_projector_layer_norm": true, "adapter_bias": false
+                    }
+                }),
+            ),
+            (
+                "processor_config.json",
+                serde_json::json!({
+                    "image_break_token": "[IMG_BREAK]", "image_end_token": "[IMG_END]",
+                    "image_processor": {
+                        "do_convert_rgb": true, "do_normalize": true, "do_pad": true,
+                        "do_rescale": true, "do_resize": true,
+                        "image_mean": [0.48145466_f64, 0.4578275_f64, 0.40821073_f64],
+                        "image_processor_type": "PixtralImageProcessor",
+                        "image_std": [0.26862954_f64, 0.26130258_f64, 0.27577711_f64],
+                        "patch_size": 14, "resample": 3,
+                        "rescale_factor": 0.00392156862745098_f64,
+                        "size": {"longest_edge": 1540}
+                    },
+                    "image_token": "[IMG]", "patch_size": 14,
+                    "processor_class": "PixtralProcessor", "spatial_merge_size": 2
+                }),
+            ),
+            (
+                "config.json",
+                serde_json::json!({"model_type": "mistral_large4", "image_token_index": 10}),
+            ),
+        ])
+    }
+
+    /// Trimmed from amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4.
+    fn muse_spark_model_dir() -> tempfile::TempDir {
+        model_dir(&[
+            (
+                "config.json",
+                serde_json::json!({
+                    "model_type": "muse_spark", "image_token_id": 200092,
+                    "video_token_id": 200091, "audio_token_id": 200038,
+                    "vision_config": {"patch_size": 14, "merge_size": 2, "patch_temporal": 2}
+                }),
+            ),
+            (
+                "processor_config.json",
+                serde_json::json!({
+                    "image_processor": {
+                        "do_convert_rgb": true, "do_normalize": true, "do_rescale": true,
+                        "do_resize": true, "image_mean": [0.5_f64, 0.5_f64, 0.5_f64],
+                        "image_processor_type": "MuseGlimmerImageProcessor",
+                        "image_std": [0.5_f64, 0.5_f64, 0.5_f64], "max_image_tokens": 4096,
+                        "merge_size": 2, "patch_size": 14, "resample": 1,
+                        "rescale_factor": 0.00392156862745098_f64, "temporal_patch_size": 2
+                    },
+                    "processor_class": "MuseSparkProcessor"
+                }),
+            ),
+            (
+                "tokenizer.json",
+                added_tokens(&[
+                    (200080, "<|image_start|>"),
+                    (200081, "<|image_end|>"),
+                    (200092, "<|patch|>"),
+                ]),
+            ),
+        ])
+    }
+
+    /// The image keys of `inference/config.json` in
+    /// deepseek-ai/DeepSeek-V4.1-Flash, as `config.json`. The checkpoint ships no
+    /// processor file. `deepseek_v4` is the other model type that the crate
+    /// resolves to this family; no DeepSeek-V4 checkpoint was read for it.
+    fn deepseek_v41_model_dir(model_type: &str) -> tempfile::TempDir {
+        model_dir(&[(
+            "config.json",
+            serde_json::json!({
+                "model_type": model_type, "image_token_id": 129264,
+                "vision_patch_size": 14, "vision_downsample_ratio": 3,
+                "vision_min_pixels": 295936, "vision_max_n_token": 1024,
+                "vision_max_wh_ratio": null
+            }),
+        )])
+    }
+
+    /// thinkingmachines/Inkling-Small. Its `config.json` names no image token;
+    /// `image_token_id` adds one.
+    fn inkling_model_dir(image_token_id: Option<TokenIdType>) -> tempfile::TempDir {
+        let mut config = serde_json::json!({
+            "model_type": "inkling_mm_model",
+            "vision_config": {
+                "vision_encoder_type": "hmlp", "decoder_dmodel": 4096, "patch_size": 40,
+                "temporal_patch_size": 2, "n_channels": 3, "n_layers": 4,
+                "use_vision_norm": true
+            }
+        });
+        if let Some(id) = image_token_id {
+            config["image_token_id"] = id.into();
+        }
+        model_dir(&[
+            ("config.json", config),
+            ("processor_config.json", serde_json::json!({})),
+        ])
+    }
+
+    /// One newly routed checkpoint: its name, files, placeholder id, the token
+    /// count of its reference processor for some image sizes, and the expansion
+    /// of one image.
+    struct NewFamily {
+        name: &'static str,
+        dir: tempfile::TempDir,
+        placeholder: TokenIdType,
+        counts: Vec<((u32, u32), usize)>,
+        image: (u32, u32),
+        expansion: Vec<Run>,
+    }
+
+    /// One run of an image's expansion.
+    #[derive(Clone, Copy)]
+    enum Run {
+        /// Feature positions.
+        Features(usize),
+        /// One fixed id, such as a marker or a separator.
+        Id(TokenIdType),
+    }
+
+    /// The checkpoints that route images exactly only because
+    /// `dynamo-multimodal` resolves them. The counts are those of each
+    /// family's reference processor, from the parity tables of
+    /// dynamo-multimodal 0.2.51 (`tests/fixtures/mm_parity` and
+    /// `tests/fixtures/muse_spark`): the growth of the prompt for one image.
+    /// Each comment names the processors that the table records with these
+    /// counts. None is a count that an engine reported behind Dynamo.
+    fn new_families() -> Vec<NewFamily> {
+        use Run::{Features, Id};
+        // 800x600 gives one row of two patches before the global view.
+        let step3_counts = vec![((96, 80), 171), ((800, 600), 337), ((2048, 1536), 1169)];
+        let mut families = vec![
+            // transformers 5.19.0, llava-hf/llava-1.5-7b-hf b234b804.
+            NewFamily {
+                name: "llava",
+                dir: llava_model_dir(),
+                placeholder: 32000,
+                counts: vec![((96, 80), 576), ((800, 600), 576), ((2048, 1536), 576)],
+                image: (96, 80),
+                expansion: vec![Features(576)],
+            },
+            // transformers 5.19.0, llava-hf/llava-v1.6-mistral-7b-hf 2424fdd4.
+            NewFamily {
+                name: "llava_next",
+                dir: llava_next_model_dir(),
+                placeholder: 32000,
+                counts: vec![
+                    ((96, 80), 1272),
+                    ((512, 512), 2928),
+                    ((800, 600), 2340),
+                    ((2048, 1536), 2340),
+                ],
+                image: (96, 80),
+                expansion: vec![Features(1272)],
+            },
+            // The checkpoint's own code and SGLang a8f2d96a8f,
+            // deepseek-ai/DeepSeek-V4.1-Flash 314113f8.
+            NewFamily {
+                name: "deepseek_v41",
+                dir: deepseek_v41_model_dir("deepseek_v41"),
+                placeholder: 129264,
+                counts: vec![((96, 80), 194), ((800, 600), 317), ((2048, 1536), 1001)],
+                image: (96, 80),
+                expansion: vec![Features(194)],
+            },
+            NewFamily {
+                name: "deepseek_v4",
+                dir: deepseek_v41_model_dir("deepseek_v4"),
+                placeholder: 129264,
+                counts: vec![((96, 80), 194), ((800, 600), 317), ((2048, 1536), 1001)],
+                image: (96, 80),
+                expansion: vec![Features(194)],
+            },
+            // transformers 5.27.0 and vLLM 0.35.0, tencent/Hy4 d5189e50.
+            NewFamily {
+                name: "hy_v4_vl",
+                dir: hy_v4_vl_model_dir(),
+                placeholder: 120120,
+                counts: vec![((96, 80), 8), ((800, 600), 494), ((2048, 1536), 3120)],
+                image: (96, 80),
+                expansion: vec![Features(8)],
+            },
+            // transformers 5.19.0 and vLLM 4e3463c87, google/gemma-4-31B-it 842da379.
+            NewFamily {
+                name: "gemma4",
+                dir: gemma4_model_dir(false),
+                placeholder: 258880,
+                counts: vec![((96, 80), 272), ((800, 600), 268), ((10, 1100), 177)],
+                image: (96, 80),
+                expansion: vec![Id(255999), Features(270), Id(258882)],
+            },
+            // transformers 5.19.0 and vLLM 4e3463c87, google/gemma-4-12B 1a2c7729.
+            NewFamily {
+                name: "gemma4_unified",
+                dir: gemma4_model_dir(true),
+                placeholder: 258880,
+                counts: vec![((96, 80), 272), ((800, 600), 268), ((10, 1100), 177)],
+                image: (96, 80),
+                expansion: vec![Id(255999), Features(270), Id(258882)],
+            },
+            // SGLang `muse_spark_omni.py` bef644bb,
+            // amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4 17159bf7.
+            NewFamily {
+                name: "muse_spark",
+                dir: muse_spark_model_dir(),
+                placeholder: 200092,
+                counts: vec![((100, 76), 14), ((64, 64), 11), ((800, 600), 590)],
+                image: (100, 76),
+                expansion: vec![Id(200080), Features(12), Id(200081)],
+            },
+            // transformers 5.19.0, and SGLang a2ffd21469 and vLLM 4e3463c87 on
+            // their `PixtralProcessor` path, mistralai/Mistral-Large-4-1T-A52B
+            // af26e786. Three rows of four, each closed by `[IMG_BREAK]` or
+            // `[IMG_END]`.
+            NewFamily {
+                name: "mistral_large4",
+                dir: pixtral_model_dir(),
+                placeholder: 10,
+                counts: vec![((96, 80), 15), ((800, 600), 660), ((2048, 1536), 2352)],
+                image: (96, 80),
+                expansion: vec![
+                    Features(4),
+                    Id(12),
+                    Features(4),
+                    Id(12),
+                    Features(4),
+                    Id(13),
+                ],
+            },
+            // SGLang a8f2d96a8f, thinkingmachines/Inkling-Small 8cc5877b;
+            // transformers 5.19.0 gives 6, 24 and 63. No published Inkling
+            // config names an image token, so no checkpoint is known to take
+            // this path: see `inkling_without_an_image_token_id_gets_no_processor`.
+            NewFamily {
+                name: "inkling_mm_model",
+                dir: inkling_model_dir(Some(64000)),
+                placeholder: 64000,
+                counts: vec![((96, 80), 20), ((200, 150), 88), ((333, 251), 221)],
+                image: (96, 80),
+                expansion: vec![Features(20)],
+            },
+        ];
+        // transformers 5.19.0 and vLLM 4e3463c87, stepfun-ai/step3 e2d67fc9 and
+        // stepfun-ai/Step-3.7-Flash 5f624407.
+        for (name, dir, ids) in step3_model_dirs() {
+            let [patch, start, end, patch_start, patch_end, _newline] = ids;
+            families.push(NewFamily {
+                name,
+                dir,
+                placeholder: patch,
+                counts: step3_counts.clone(),
+                image: (800, 600),
+                expansion: vec![
+                    Id(patch_start),
+                    Features(81),
+                    Id(patch_end),
+                    Id(patch_start),
+                    Features(81),
+                    Id(patch_end),
+                    Id(start),
+                    Features(169),
+                    Id(end),
+                ],
+            });
+        }
+        families
+    }
+
+    #[test]
+    fn newly_routed_families_count_like_their_reference_processor() {
+        for family in new_families() {
+            let name = family.name;
+            let processor = counter(family.dir.path());
+            assert_eq!(
+                resolve_exact_routing_image_token_id(
+                    "/models/internal-checkpoint",
+                    family.dir.path()
+                ),
+                Some(family.placeholder),
+                "{name}"
+            );
+            assert_eq!(
+                processor.placeholder_token_id(),
+                family.placeholder,
+                "{name}"
+            );
+            assert!(!processor.uses_request_context_budget(), "{name}");
+            for ((w, h), expected) in family.counts {
+                assert_eq!(
+                    processor.count_tokens(w, h).unwrap(),
+                    expected,
+                    "{name} {w}x{h}"
+                );
+            }
+            for runtime in [
+                ImageRoutingRuntime::BackendNeutral,
+                ImageRoutingRuntime::VllmNativeGenerate,
+            ] {
+                assert!(
+                    ImageRoutingProcessor::try_new_for_runtime(
+                        "/models/internal-checkpoint",
+                        family.dir.path(),
+                        runtime
+                    )
+                    .is_ok(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn newly_routed_families_follow_the_crate_layout() {
+        for family in new_families() {
+            let name = family.name;
+            let placeholder = family.placeholder;
+            let processor = counter(family.dir.path());
+            let expansion = processor
+                .expand_images(
+                    &[7, placeholder, 8],
+                    &[family.image],
+                    16384,
+                    &RoutingTestTokenizer,
+                )
+                .unwrap();
+            let mut expected = ExpandedImages {
+                tokens: vec![7],
+                spans: Vec::new(),
+                feature_ranges: vec![Vec::new()],
+                merges_feature_runs: false,
+            };
+            for run in &family.expansion {
+                match *run {
+                    Run::Features(n) => {
+                        let start = expected.tokens.len();
+                        expected.tokens.extend(std::iter::repeat_n(placeholder, n));
+                        expected.feature_ranges[0].push(start..start + n);
+                    }
+                    Run::Id(id) => expected.tokens.push(id),
+                }
+            }
+            expected.spans.push(1..expected.tokens.len());
+            expected.tokens.push(8);
+            assert_eq!(expansion, expected, "{name}");
+            // The count is the image's whole span.
+            let (w, h) = family.image;
+            assert_eq!(
+                processor.count_tokens(w, h).unwrap(),
+                expansion.spans[0].len(),
+                "{name}"
+            );
+            assert_eq!(
+                expansion.has_structural_tokens(),
+                family.expansion.len() > 1,
+                "{name}"
+            );
+            // A prompt without the placeholder disables exact routing.
+            assert!(
+                processor
+                    .expand_images(&[7, 8], &[family.image], 16384, &RoutingTestTokenizer)
+                    .is_err(),
+                "{name}"
+            );
+        }
+    }
+
+    /// Pins the routing tokens of each newly routed family, as
+    /// `image_routing_tokens_are_pinned_for_each_family` does for the families
+    /// that were routed before. The values were recorded from this code, so
+    /// they show a later change; they are not a reference from an engine.
+    #[test]
+    fn image_routing_tokens_are_pinned_for_each_newly_routed_family() {
+        type Pinned = [Option<(usize, u64)>; 8];
+        // Checkpoints that resolve to one spec share their tokens.
+        let pinned: [(&[&str], Pinned); 10] = [
+            (
+                &["llava"][..],
+                [
+                    Some((578, 0x39f08bc61b293bc2)),
+                    Some((579, 0x103b1afefe0c5edf)),
+                    Some((1155, 0x8916a0a87cb0a1f6)),
+                    Some((1156, 0x6451e99e287df08b)),
+                    Some((1732, 0xe23931d0f95d1024)),
+                    Some((1733, 0xa147494070102029)),
+                    None,
+                    None,
+                ],
+            ),
+            (
+                &["llava_next"][..],
+                [
+                    Some((1950, 0xca0dd69a0633d1c5)),
+                    Some((1951, 0xcd345f09d23f2ff)),
+                    Some((4879, 0x463fa5c047a38be5)),
+                    Some((4880, 0xa11cd6a4a314c4ec)),
+                    Some((5960, 0x9c16fee1f92d024d)),
+                    Some((5961, 0xbe2620af08bfa84f)),
+                    None,
+                    None,
+                ],
+            ),
+            (
+                &["deepseek_v41", "deepseek_v4"][..],
+                [
+                    Some((970, 0x4adbaf6016794326)),
+                    Some((971, 0x8012b652ee2ab5b4)),
+                    Some((1155, 0x7eec7990c8d0561e)),
+                    Some((1156, 0xf46ad434eba43638)),
+                    Some((1354, 0x43c1c68b3705115d)),
+                    Some((1355, 0xc7656ddc7dac2356)),
+                    None,
+                    None,
+                ],
+            ),
+            (
+                &["hy_v4_vl"][..],
+                [
+                    Some((2076, 0x109872f5bcab728b)),
+                    Some((2077, 0xa55c200c3ca8bee1)),
+                    Some((2287, 0x1fc9eca031ea4a18)),
+                    Some((2288, 0x8795750e5b53a866)),
+                    Some((2297, 0x735b664aa2e88ea5)),
+                    Some((2298, 0x2377ea8236a8209e)),
+                    None,
+                    None,
+                ],
+            ),
+            (
+                &["gemma4", "gemma4_unified"][..],
+                [
+                    Some((268, 0x7b9b3eb3b01c6a09)),
+                    Some((269, 0xbccbe6162ba83d2)),
+                    Some((527, 0xd8922cc4514e0c9f)),
+                    Some((528, 0x1462e67c8b495ef6)),
+                    Some((785, 0x3004c891930e9878)),
+                    Some((786, 0x90349da2f050d1b0)),
+                    Some((526, 0xf7a2a1c60e6eb31b)),
+                    Some((527, 0xaf25e79cbbc4c167)),
+                ],
+            ),
+            (
+                &["muse_spark"][..],
+                [
+                    Some((2695, 0xd18609b8872e5d00)),
+                    Some((2696, 0xd7d2f13a21c7fe0b)),
+                    Some((2954, 0x6553a90084d56d97)),
+                    Some((2955, 0xb62063504fe75a1c)),
+                    Some((2958, 0x5d3d7bb077433536)),
+                    Some((2959, 0xd8f6b310811eacc)),
+                    Some((2953, 0x5c409b4bd8980be9)),
+                    Some((2954, 0x27f1ed0dc5a4f013)),
+                ],
+            ),
+            (
+                &["mistral_large4"][..],
+                [
+                    Some((1738, 0xf094a9f63ab0c420)),
+                    Some((1739, 0x158dad769bc6169c)),
+                    Some((2011, 0x5c2e9b92b678eea9)),
+                    Some((2012, 0x3919a0aae8382816)),
+                    Some((2014, 0xa84145f0d6e66095)),
+                    Some((2015, 0x9ab89a2dd6c59b56)),
+                    Some((2010, 0x785530cb06cfc51b)),
+                    Some((2011, 0xc7d570fb29fa6576)),
+                ],
+            ),
+            (
+                &["inkling_mm_model"][..],
+                [
+                    Some((1510, 0xcebb6f72ece85faa)),
+                    Some((1511, 0x24717e71ae5672e8)),
+                    Some((2040, 0x740bf8bb95e1bea2)),
+                    Some((2041, 0x3cb112a6ff560156)),
+                    Some((2042, 0x9fbc854fd310cce)),
+                    Some((2043, 0xe76c0a5b69aa32ae)),
+                    None,
+                    None,
+                ],
+            ),
+            (
+                &["step3_vl", "step3p7", "step5_vl"][..],
+                [
+                    Some((838, 0xe461bce3cf5ff654)),
+                    Some((839, 0x2b0b6f22c2a78b6d)),
+                    Some((1010, 0x6e97766546329936)),
+                    Some((1011, 0xa1acdf61c581723)),
+                    Some((1182, 0x23ea5efee42fd1d4)),
+                    Some((1183, 0xe909378bd5dd8ee9)),
+                    Some((1009, 0x278881891de33061)),
+                    Some((1010, 0xa5a697e87bb3fd4d)),
+                ],
+            ),
+            (
+                &["step_robotics"][..],
+                [
+                    Some((838, 0x8a77d73f45570bdf)),
+                    Some((839, 0xb9338d79429a24f1)),
+                    Some((1010, 0xb897bac113cdcdb4)),
+                    Some((1011, 0x41f42fc9355686f2)),
+                    Some((1182, 0x4835b6e5bd049623)),
+                    Some((1183, 0x767c2d139a1203c3)),
+                    Some((1009, 0x469672497ba60cb9)),
+                    Some((1010, 0x6c96724a5b9902f6)),
+                ],
+            ),
+        ];
+        let pinned: Vec<(&str, Pinned)> = (pinned.iter())
+            .flat_map(|(names, pinned)| names.iter().map(move |name| (*name, *pinned)))
+            .collect();
+        let families = new_families();
+        assert_eq!(
+            families
+                .iter()
+                .map(|family| family.name)
+                .collect::<Vec<_>>(),
+            pinned.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+        );
+        for (family, (name, pinned)) in families.iter().zip(pinned) {
+            let placeholder = family.placeholder;
+            let counter = counter(family.dir.path());
+            let mut routed = Vec::new();
+            for count in 1..=3 {
+                // 1007 <image> 1008 <image> 1009 <image> 1010: text ids that
+                // no family here reads as a token of its own.
+                let mut prompt = vec![1007];
+                for image in 0..count {
+                    prompt.extend([placeholder, 1008 + image as TokenIdType]);
+                }
+                for prepend_bos in [None, Some(1)] {
+                    routed.push(parity_expand(
+                        &counter,
+                        placeholder,
+                        prepend_bos,
+                        &parity_images(count),
+                        &prompt,
+                    ));
+                }
+            }
+            // Two placeholders in a row. A family whose images are bare feature
+            // runs is refused; one that closes each image with a fixed id is
+            // routed.
+            for prepend_bos in [None, Some(1)] {
+                routed.push(parity_expand(
+                    &counter,
+                    placeholder,
+                    prepend_bos,
+                    &parity_images(2),
+                    &[1007, placeholder, placeholder, 1008],
+                ));
+            }
+            assert_eq!(routed, pinned, "{name}");
+        }
+    }
+
+    fn png_data_url(width: u32, height: u32) -> String {
+        use base64::Engine;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        ::image::DynamicImage::new_rgb8(width, height)
+            .write_to(&mut png, ::image::ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+        )
+    }
+
+    #[test]
+    fn generate_routes_only_images_that_are_one_bare_feature_run() {
+        let url = png_data_url(96, 80);
+        let (llava, gemma4) = (llava_model_dir(), gemma4_model_dir(false));
+        // LLaVA-1.5 writes 576 feature ids for the image. Gemma 4 also writes
+        // `<|image>` and `<image|>` around them.
+        for (dir, placeholder, routed) in [
+            (llava.path(), 32000, Some((2 + 576, 1))),
+            (gemma4.path(), 258880, None),
+        ] {
+            let counter = counter(dir);
+            assert!(counter.supports_generate_image_routing());
+            let routing = ImageRoutingInputs {
+                tokenizer: &RoutingTestTokenizer,
+                counter: &counter,
+                image_token_id: placeholder,
+                prepend_bos: None,
+                context_length: 16384,
+                block_size: 16,
+                dimension_policy: RoutingImageDimensionPolicy::Encoded,
+            }
+            .data_url_image_routing(&[7, placeholder, 8], &[url.as_str()]);
+            assert_eq!(
+                routing.map(|(info, hashes)| (info.expanded_prompt_len, hashes.len())),
+                routed,
+                "{}",
+                dir.display()
+            );
+        }
+    }
+
+    /// Llama 4 and Phi-3 Vision resolve in `dynamo-multimodal`, and the crate
+    /// lays out their images, but not at the one id that the frontend and its
+    /// workers use for an image. They get no processor.
+    #[test]
+    fn families_without_one_placeholder_id_get_no_processor() {
+        let model_id = "/models/internal-checkpoint";
+        let image = [MediaMetadata::Image {
+            width: 800,
+            height: 600,
+        }];
+        let no_processor = |dir: &Path, reason: &str| {
+            let error = ImageRoutingProcessor::try_new(model_id, dir).err().unwrap();
+            assert_eq!(format!("{error:#}"), reason);
+            assert_eq!(resolve_exact_routing_image_token_id(model_id, dir), None);
+        };
+
+        // Llama 4: the chat template writes `<|image|>` (200090), and the
+        // features sit at `<|patch|>` (200092).
+        let dir = llama4_model_dir();
+        let spec = spec_from_model_dir(dir.path()).unwrap();
+        assert!(matches!(spec, ProcessorSpec::Llama4(_)));
+        assert_eq!(spec.model_facts().unwrap().token_ids.image, 200092);
+        no_processor(
+            dir.path(),
+            "mm-routing: model_id=\"/models/internal-checkpoint\": dynamo-multimodal lays out no \
+             image at placeholder id 200092, the id of its feature positions: prompt has 0 media \
+             placeholder(s) but 1 media item(s)",
+        );
+        // On a prompt with `<|image|>` the crate writes the tile tokens: for
+        // 800x600, two rows of three tiles, then the whole-image tile. The
+        // length is that of transformers 5.19.0 (1017 tokens for the image).
+        let family = build_processor(spec).unwrap();
+        let prompt = [7, 200090, 8];
+        let layout = family.layout_from_metadata(&prompt, &image).unwrap();
+        let expanded = apply_token_layout(&prompt, &layout).unwrap();
+        let patches = [200092; 144];
+        let mut expected = vec![7, 200080];
+        for _row in 0..2 {
+            for separator in [200084, 200084, 200085] {
+                expected.extend(patches);
+                expected.push(separator);
+            }
+        }
+        expected.push(200090);
+        expected.extend(patches);
+        expected.extend([200081, 8]);
+        assert_eq!(expanded.input_ids, expected);
+        assert_eq!(expanded.input_ids.len(), 2 + 1017);
+        assert_eq!(family.num_media_tokens(&image[0]).unwrap(), 1017);
+
+        // Phi-3 Vision: the crate expands one tag `-k` for image k, as the
+        // checkpoint's processor writes it. The frontend's prompt holds the
+        // text tokens of `<|image_1|>` and no tag.
+        let dir = phi3_v_model_dir();
+        let spec = spec_from_model_dir(dir.path()).unwrap();
+        assert!(matches!(spec, ProcessorSpec::Phi3V(_)));
+        assert_eq!(spec.model_facts().unwrap().token_ids.image, 32044);
+        no_processor(
+            dir.path(),
+            "mm-routing: model_id=\"/models/internal-checkpoint\": dynamo-multimodal lays out no \
+             image at placeholder id 32044, the id of its feature positions: phi3_v: the prompt \
+             tags 0 image(s) but 1 were given",
+        );
+        let family = build_processor(spec).unwrap();
+        assert!(family.layout_from_metadata(&[7, 32044, 8], &image).is_err());
+        let layout = family.layout_from_metadata(&[7, -1, 8], &image).unwrap();
+        let expanded = apply_token_layout(&[7, -1, 8], &layout).unwrap();
+        // 757 tokens for the image: transformers 5.19.0 on the checkpoint.
+        let mut expected = vec![7];
+        expected.extend([-1; 757]);
+        expected.push(8);
+        assert_eq!(expanded.input_ids, expected);
+    }
+
+    /// Inkling resolves in `dynamo-multimodal` with SGLang's placeholder, which
+    /// is no token of the tokenizer.
+    #[test]
+    fn inkling_without_an_image_token_id_gets_no_processor() {
+        let dir = inkling_model_dir(None);
+        let spec = spec_from_model_dir(dir.path()).unwrap();
+        assert!(matches!(spec, ProcessorSpec::Inkling(_)));
+        assert_eq!(spec.model_facts().unwrap().token_ids.image, -101);
+        let model_id = "thinkingmachines/Inkling-Small";
+        assert_eq!(
+            ImageRoutingProcessor::try_new(model_id, dir.path())
+                .err()
+                .unwrap()
+                .to_string(),
+            "mm-routing: image token id is negative"
+        );
+        assert_eq!(
+            resolve_exact_routing_image_token_id(model_id, dir.path()),
+            None
         );
     }
 }

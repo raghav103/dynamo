@@ -1506,6 +1506,14 @@ impl ImageRoutingInputs<'_> {
         images: &[MmImageEntry],
         token_ids: &[TokenIdType],
     ) -> Option<(Vec<TokenIdType>, usize)> {
+        let expansion = self.layout(images, token_ids)?;
+        let expanded = expand_mm_routing_tokens(self.prepend_bos, images, &expansion);
+        let expanded_prompt_len = expanded.len();
+        Some((expanded, expanded_prompt_len))
+    }
+
+    /// The layout of the images of a request that exact routing can serve.
+    fn layout(&self, images: &[MmImageEntry], token_ids: &[TokenIdType]) -> Option<ExpandedImages> {
         let image_token_id = self.image_token_id;
         let placeholder_count = token_ids
             .iter()
@@ -1533,9 +1541,7 @@ impl ImageRoutingInputs<'_> {
         if expansion.merges_feature_runs {
             return None;
         }
-        let expanded = expand_mm_routing_tokens(self.prepend_bos, images, &expansion);
-        let expanded_prompt_len = expanded.len();
-        Some((expanded, expanded_prompt_len))
+        Some(expansion)
     }
 
     fn data_url_image_routing(
@@ -1576,7 +1582,14 @@ impl ImageRoutingInputs<'_> {
                 })
             })
             .collect::<Option<_>>()?;
-        let (mut expanded, expanded_prompt_len) = self.expand(&images, token_ids)?;
+        let expansion = self.layout(&images, token_ids)?;
+        // Generate sends no MM metadata for a block that holds only structural
+        // tokens, so it routes only images that are one bare feature run.
+        if expansion.has_structural_tokens() {
+            return None;
+        }
+        let mut expanded = expand_mm_routing_tokens(self.prepend_bos, &images, &expansion);
+        let expanded_prompt_len = expanded.len();
         let total_tokens = expanded.len().div_ceil(self.block_size) * self.block_size;
         expanded.resize(total_tokens, 0);
         let mm_hashes = images.iter().map(|image| image.mm_hash).collect();
