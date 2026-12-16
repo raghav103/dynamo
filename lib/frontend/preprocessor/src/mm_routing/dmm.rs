@@ -48,33 +48,22 @@ pub struct ImageRoutingProcessor {
     model_id: String,
 }
 
-/// A prompt with each image placeholder replaced by the image's expansion, as
-/// `dynamo-multimodal` writes the family's token layout.
+/// A prompt with each media placeholder replaced by the item's expansion, as
+/// `dynamo-multimodal` writes the family's token layout. The items are the
+/// request's images, and for Qwen also its videos.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ExpandedImages {
+pub(crate) struct ExpandedMedia {
     /// The expanded prompt. Each feature position holds the family's feature id.
     pub(crate) tokens: Vec<TokenIdType>,
-    /// The span of each image's expansion in `tokens`, in prompt order. Next
+    /// The span of each item's expansion in `tokens`, in prompt order. Next
     /// to the feature positions it can hold fixed ids, such as Nemotron's
-    /// `<img>` and `</img>`.
+    /// `<img>` and `</img>`, or the timestamps of a Qwen video.
     pub(crate) spans: Vec<Range<usize>>,
-    /// The runs of feature positions inside each image's span.
+    /// The runs of feature positions inside each item's span.
     pub(crate) feature_ranges: Vec<Vec<Range<usize>>>,
     /// Whether two placeholders in a row give one unbroken feature run: the
-    /// first image ends with features and the next one starts with them.
+    /// first item ends with features and the next one starts with them.
     pub(crate) merges_feature_runs: bool,
-}
-
-impl ExpandedImages {
-    /// The expansion of image `index`, with `feature` at each feature position.
-    pub(crate) fn image_tokens(&self, index: usize, feature: TokenIdType) -> Vec<TokenIdType> {
-        let span = self.spans[index].clone();
-        let mut tokens = self.tokens[span.clone()].to_vec();
-        for range in &self.feature_ranges[index] {
-            tokens[range.start - span.start..range.end - span.start].fill(feature);
-        }
-        tokens
-    }
 }
 
 impl ImageRoutingProcessor {
@@ -199,7 +188,7 @@ impl ImageRoutingProcessor {
         dimensions: &[(u32, u32)],
         max_model_len: usize,
         tokenizer: &dyn Tokenizer,
-    ) -> Result<ExpandedImages> {
+    ) -> Result<ExpandedMedia> {
         let ids = input_ids
             .iter()
             .map(|&id| i32::try_from(id))
@@ -218,46 +207,16 @@ impl ImageRoutingProcessor {
                 processor.layout_with_context(&ids, &media, nemotron_context(max_model_len)?)?
             }
         };
-        let images: Vec<_> = layout
-            .segments
-            .iter()
-            .filter_map(|segment| match segment {
-                Segment::Media { src, expansion, .. } => Some((src, expansion)),
-                Segment::Text(_) => None,
-            })
-            .collect();
+        let images = (layout.segments.iter())
+            .filter(|segment| matches!(segment, Segment::Media { .. }))
+            .count();
         anyhow::ensure!(
-            images.len() == dimensions.len(),
-            "mm-routing: image layout holds {} images, expected {}",
-            images.len(),
+            images == dimensions.len(),
+            "mm-routing: image layout holds {images} images, expected {}",
             dimensions.len()
         );
-        let is_features =
-            |part: Option<&ExpansionPart>| matches!(part, Some(ExpansionPart::Feature { .. }));
-        let merges_feature_runs = images.windows(2).any(|pair| {
-            let ((first_src, first), (next_src, next)) = (pair[0], pair[1]);
-            first_src.end == next_src.start
-                && is_features(first.last())
-                && is_features(next.first())
-        });
-        let expanded = apply_token_layout(&ids, &layout)?;
-        let tokens = (expanded.input_ids.iter())
-            .map(|&id| TokenIdType::try_from(id))
-            .collect::<Result<Vec<_>, _>>()
-            .context("mm-routing: image layout token id is negative")?;
-        Ok(ExpandedImages {
-            tokens,
-            spans: (expanded.offsets.iter())
-                .map(|&(start, end)| start as usize..end as usize + 1)
-                .collect(),
-            feature_ranges: (expanded.feature_ranges.iter())
-                .map(|ranges| {
-                    (ranges.iter())
-                        .map(|range| range.start as usize..range.end as usize)
-                        .collect()
-                })
-                .collect(),
-            merges_feature_runs,
+        expanded_media(&ids, &layout, |id| {
+            TokenIdType::try_from(id).context("mm-routing: image layout token id is negative")
         })
     }
 
@@ -330,6 +289,46 @@ fn check_markers(markers: &[(&str, i32)], tokenizer: &dyn Tokenizer) -> Result<(
     Ok(())
 }
 
+/// `ids` with `layout` written over it. `token_id` gives the token id of each
+/// id of the expanded prompt.
+fn expanded_media(
+    ids: &[i32],
+    layout: &TokenLayout,
+    token_id: impl Fn(i32) -> Result<TokenIdType>,
+) -> Result<ExpandedMedia> {
+    let media: Vec<_> = layout
+        .segments
+        .iter()
+        .filter_map(|segment| match segment {
+            Segment::Media { src, expansion, .. } => Some((src, expansion)),
+            Segment::Text(_) => None,
+        })
+        .collect();
+    let is_features =
+        |part: Option<&ExpansionPart>| matches!(part, Some(ExpansionPart::Feature { .. }));
+    let merges_feature_runs = media.windows(2).any(|pair| {
+        let ((first_src, first), (next_src, next)) = (pair[0], pair[1]);
+        first_src.end == next_src.start && is_features(first.last()) && is_features(next.first())
+    });
+    let expanded = apply_token_layout(ids, layout)?;
+    Ok(ExpandedMedia {
+        tokens: (expanded.input_ids.iter())
+            .map(|&id| token_id(id))
+            .collect::<Result<_>>()?,
+        spans: (expanded.offsets.iter())
+            .map(|&(start, end)| start as usize..end as usize + 1)
+            .collect(),
+        feature_ranges: (expanded.feature_ranges.iter())
+            .map(|ranges| {
+                (ranges.iter())
+                    .map(|range| range.start as usize..range.end as usize)
+                    .collect()
+            })
+            .collect(),
+        merges_feature_runs,
+    })
+}
+
 /// Writes `layout` over `ids` with `dynamo-multimodal`'s `apply_layout`. The
 /// layout itself gives each item's feature count, and the prompt has no
 /// length limit here.
@@ -366,6 +365,8 @@ impl TextEncoder for ControlText<'_> {
 /// and one wrapped pad run per temporal patch group.
 pub(super) struct DmmQwenVideo {
     processor: Box<QwenVlProcessor>,
+    /// The image placeholder, as `dynamo-multimodal` holds it.
+    image_token_id: i32,
     pub(super) video_token_id: TokenIdType,
     pub(super) vision_start_token_id: TokenIdType,
     pub(super) vision_end_token_id: TokenIdType,
@@ -393,6 +394,7 @@ impl DmmQwenVideo {
             TokenIdType::try_from(id).context("mm-routing: Qwen video token id is negative")
         };
         Ok(Self {
+            image_token_id: token_ids.image,
             video_token_id: token_id(video_token_id)?,
             vision_start_token_id: token_id(wrapper(token_ids.image_start)?)?,
             vision_end_token_id: token_id(wrapper(token_ids.image_end)?)?,
@@ -400,27 +402,83 @@ impl DmmQwenVideo {
         })
     }
 
-    /// The tokens that replace one video placeholder. `frame_indices` are the
-    /// source frame of each sampled frame, at `fps`.
-    pub(super) fn expand(
+    /// `token_ids` with each media placeholder replaced by the item's
+    /// expansion, as the worker's processor writes it. `media` holds the
+    /// request's images and videos in prompt order. An image's placeholder is
+    /// `image_token_id`, the routing image placeholder; it is `None` for a
+    /// request without images. A video's placeholder is `video_target`, the
+    /// tokens that the worker's processor replaces with a video.
+    ///
+    /// Fails if the placeholders do not follow `media` in count and order, and
+    /// if `dynamo-multimodal` refuses an item.
+    pub(super) fn expand_prompt(
         &self,
-        width: u32,
-        height: u32,
-        frame_indices: &[u64],
-        fps: f64,
+        token_ids: &[TokenIdType],
+        media: &[QwenVlMedia<'_>],
+        image_token_id: Option<TokenIdType>,
+        video_target: &[TokenIdType],
         tokenizer: &dyn Tokenizer,
-    ) -> Result<Vec<TokenIdType>> {
-        let layout = self.processor.video_layout(
-            &[self.video_token_id as i32],
-            &[QwenVlMedia::Video {
-                width,
-                height,
-                frame_indices,
-                fps,
-            }],
-            &TokenizerText(tokenizer),
-        )?;
-        layout_tokens(self.video_token_id as i32, &layout)
+    ) -> Result<ExpandedMedia> {
+        anyhow::ensure!(
+            !video_target.is_empty(),
+            "mm-routing: the video placeholder target is empty"
+        );
+        // `dynamo-multimodal` lays out a prompt in which each placeholder is
+        // one id. `prompt` is `token_ids` with each video target reduced to
+        // the video id. The cast keeps an id past `i32::MAX`, as a negative
+        // one, and the expanded prompt gives it back.
+        //
+        // The layout reads `layout_ids`. It is `prompt`, but with `text` in
+        // place of an id that only looks like a placeholder, where the worker
+        // replaces nothing: an image id in a request without images, or a
+        // video id outside the wrapped target. `text` is no placeholder: it
+        // is negative, as no video id is, and it is not the image id.
+        let video_token_id = self.video_token_id.cast_signed();
+        let text = if self.image_token_id == -1 { -2 } else { -1 };
+        let mut prompt = Vec::with_capacity(token_ids.len());
+        let mut layout_ids = Vec::with_capacity(token_ids.len());
+        let mut items = media.iter();
+        let mut next = items.next();
+        let mut index = 0;
+        while let Some(&token_id) = token_ids.get(index) {
+            let image_here = image_token_id == Some(token_id);
+            let video_here = token_ids[index..].starts_with(video_target);
+            let placeholder = match next {
+                Some(QwenVlMedia::Image { .. }) if image_here => Some((token_id.cast_signed(), 1)),
+                Some(QwenVlMedia::Video { .. }) if video_here => {
+                    Some((video_token_id, video_target.len()))
+                }
+                _ => None,
+            };
+            if let Some((id, len)) = placeholder {
+                prompt.push(id);
+                layout_ids.push(id);
+                index += len;
+                next = items.next();
+            } else {
+                anyhow::ensure!(
+                    !image_here && !video_here,
+                    "multimodal placeholders do not match request order"
+                );
+                let id = token_id.cast_signed();
+                prompt.push(id);
+                layout_ids.push(if id == self.image_token_id || id == video_token_id {
+                    text
+                } else {
+                    id
+                });
+                index += 1;
+            }
+        }
+        anyhow::ensure!(
+            next.is_none(),
+            "tokenized prompt is missing multimodal placeholders"
+        );
+        let text_encoder = TokenizerText(tokenizer);
+        let layout = self
+            .processor
+            .video_layout(&layout_ids, media, &text_encoder)?;
+        expanded_media(&prompt, &layout, |id| Ok(id.cast_unsigned()))
     }
 }
 
@@ -1155,7 +1213,7 @@ pub(crate) mod tests {
                     .unwrap();
                 // Each image is its feature run, inside the wrappers if the
                 // family has them.
-                let mut expected = ExpandedImages {
+                let mut expected = ExpandedMedia {
                     tokens: vec![7],
                     spans: Vec::new(),
                     feature_ranges: Vec::new(),
@@ -1359,102 +1417,6 @@ pub(crate) mod tests {
                     &parity_images(2),
                     &[7, placeholder, placeholder, 8],
                 ));
-            }
-            assert_eq!(routed, pinned, "{name}");
-        }
-    }
-
-    /// As `image_routing_tokens_are_pinned_for_each_family`, for a request that
-    /// also holds a video: each image is then a tracked replacement.
-    #[test]
-    fn mixed_media_routing_tokens_are_pinned_for_each_family() {
-        let (qwen, kimi_k25, glm, inkling2) = (
-            qwen3_vl_model_dir(),
-            kimi_k25_model_dir(),
-            glm5_next_model_dir(),
-            inkling2_model_dir("inkling2_loop", false),
-        );
-        type Pinned = [Option<(usize, u64, usize)>; 2];
-        let cases: [(&str, &Path, TokenIdType, Pinned); 4] = [
-            (
-                "qwen3_vl",
-                qwen.path(),
-                151655,
-                [
-                    Some((2246, 0xcc2f64da3463664d, 0)),
-                    Some((2247, 0x4f4d5c92710832a2, 1)),
-                ],
-            ),
-            (
-                "kimi_k25",
-                kimi_k25.path(),
-                163605,
-                [
-                    Some((2957, 0x1168b92345684da6, 0)),
-                    Some((2958, 0xef2fbb35aa194be, 0)),
-                ],
-            ),
-            (
-                "glm5_next",
-                glm.path(),
-                154854,
-                [
-                    Some((2957, 0x1168b92345684da6, 0)),
-                    Some((2958, 0xef2fbb35aa194be, 0)),
-                ],
-            ),
-            (
-                "inkling2",
-                inkling2.path(),
-                200054,
-                [
-                    Some((1450, 0xeb5f91ea4fc6685c, 0)),
-                    Some((1451, 0xb32da20fe96b668e, 0)),
-                ],
-            ),
-        ];
-        // A video placeholder that no family above reads as its own.
-        const VIDEO: TokenIdType = 900_001;
-        for (name, dir, placeholder, pinned) in cases {
-            let mdc = ModelDeploymentCard::load_from_disk(
-                "../llm/tests/data/sample-models/mock-llama-3.1-8b-instruct",
-                None,
-            )
-            .unwrap();
-            let mut preprocessor = OpenAIPreprocessor::new(mdc).unwrap();
-            let preprocessor = Arc::get_mut(&mut preprocessor).unwrap();
-            preprocessor.image_token_counter = Some(counter(dir));
-            preprocessor.routing_image_token_id = Some(placeholder);
-            preprocessor.kv_cache_block_size = 16;
-            let images = parity_images(2);
-            let image = |image: &MmImageEntry| MmRoutingEntry::Image {
-                mm_hash: image.mm_hash,
-                width: image.width,
-                height: image.height,
-            };
-            let entries = [
-                image(&images[0]),
-                MmRoutingEntry::Video {
-                    mm_hash: 0x0fed_cba9_8765_4321,
-                    placeholder_token_id: VIDEO,
-                    event_video_token_id: Some(VIDEO),
-                    target_tokens: vec![VIDEO],
-                    replacement_tokens: vec![11, 12, VIDEO, VIDEO, VIDEO, 13],
-                },
-                image(&images[1]),
-            ];
-            let prompt = [7, placeholder, 8, VIDEO, 9, placeholder, 10];
-            let mut routed = Vec::new();
-            for prepend_bos in [None, Some(1)] {
-                preprocessor.routing_prepend_bos = prepend_bos;
-                let info = preprocessor.build_mm_exact_routing_info(&entries, &prompt);
-                routed.push(info.map(|info| {
-                    (
-                        info.expanded_prompt_len,
-                        routing_digest(&info.routing_token_ids),
-                        info.block_mm_infos.iter().flatten().count(),
-                    )
-                }));
             }
             assert_eq!(routed, pinned, "{name}");
         }

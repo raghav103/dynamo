@@ -20,6 +20,8 @@ use serde::Deserialize;
 use dynamo_frontend_protocols::TokenIdType;
 use dynamo_tokenizers::traits::Tokenizer;
 
+use dmm::ExpandedMedia;
+
 /// Which token sequence the running vLLM Qwen3 processor replaces for video.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -202,6 +204,35 @@ impl VideoRoutingInput<'_> {
     }
 }
 
+/// What routing keeps of one decoded video until the request's prompt is laid
+/// out.
+#[derive(Debug, Clone)]
+pub(crate) enum VideoRoutingItem {
+    /// A Qwen video. [`VideoRoutingProcessor::expand_prompt`] lays it out
+    /// with the request's other media.
+    Qwen(qwen3::QwenVideoItem),
+    /// The tokens that replace the video's target tokens in the prompt.
+    Replacement(VideoRoutingReplacement),
+}
+
+impl VideoRoutingItem {
+    /// Token ID passed to the worker KV-event normalizer for video runs.
+    pub(crate) fn event_video_token_id(&self) -> Option<TokenIdType> {
+        match self {
+            Self::Qwen(video) => Some(video.video_token_id),
+            Self::Replacement(replacement) => replacement.event_video_token_id,
+        }
+    }
+}
+
+/// One media item of a request, for [`VideoRoutingProcessor::expand_prompt`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RoutingMedia<'a> {
+    Image { width: u32, height: u32 },
+    Video(&'a VideoRoutingItem),
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct VideoRoutingReplacement {
     pub placeholder_token_id: TokenIdType,
     /// Token ID passed to the worker KV-event normalizer for video runs.
@@ -257,13 +288,42 @@ impl VideoRoutingProcessor {
         Ok(Some(Self { model }))
     }
 
-    pub(crate) fn build_replacement(
-        &self,
-        input: &VideoRoutingInput<'_>,
-    ) -> Result<VideoRoutingReplacement> {
+    /// What routing keeps of one decoded video. Fails for a video that the
+    /// model's processor refuses; the request then gets no exact routing.
+    pub(crate) fn video_item(&self, input: &VideoRoutingInput<'_>) -> Result<VideoRoutingItem> {
         match &self.model {
-            SupportedVideoModel::Qwen3(spec) => spec.build_replacement(input),
-            SupportedVideoModel::Nemotron(spec) => spec.build_replacement(input),
+            SupportedVideoModel::Qwen3(spec) => {
+                spec.prepare_input(input).map(VideoRoutingItem::Qwen)
+            }
+            SupportedVideoModel::Nemotron(spec) => spec
+                .build_replacement(input)
+                .map(VideoRoutingItem::Replacement),
+            #[cfg(test)]
+            SupportedVideoModel::TestStub => anyhow::bail!("test video routing processor stub"),
+        }
+    }
+
+    /// `token_ids` with each placeholder of `media` replaced by the item's
+    /// expansion, as the worker's processor writes it. `media` holds the
+    /// request's images and videos in prompt order. `image_token_id` is the
+    /// routing image placeholder; pass `None` for a request without images.
+    ///
+    /// Only Qwen lays out a prompt. Fails for another model, if the
+    /// placeholders do not follow `media` in count and order, and if the
+    /// processor refuses an item.
+    pub(crate) fn expand_prompt(
+        &self,
+        token_ids: &[TokenIdType],
+        media: &[RoutingMedia<'_>],
+        image_token_id: Option<TokenIdType>,
+    ) -> Result<ExpandedMedia> {
+        match &self.model {
+            SupportedVideoModel::Qwen3(spec) => {
+                spec.expand_prompt(token_ids, media, image_token_id)
+            }
+            SupportedVideoModel::Nemotron(_) => {
+                anyhow::bail!("mm-routing: a Nemotron video is written as its replacement")
+            }
             #[cfg(test)]
             SupportedVideoModel::TestStub => anyhow::bail!("test video routing processor stub"),
         }
